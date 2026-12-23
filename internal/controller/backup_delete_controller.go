@@ -39,9 +39,9 @@ const (
 	// (e.g. because of dependent backups) is retried instead of being left stuck.
 	DeletionRetryInterval time.Duration = DeletionRequestTimeout + time.Minute
 
-	// DeletionPrefetchRetryInterval is how soon BackupReconciler retries a Backup deletion
-	// when prefetching storage credentials or CustomCA data fails (for example, a missing
-	// ca.crt key in the referenced ConfigMap).
+	// DeletionPrefetchRetryInterval is how soon BackupDeletionController retries a deletion
+	// request when prefetching storage credentials or CustomCA data fails (for example, when
+	// ca.crt is temporarily missing from the referenced ConfigMap).
 	DeletionPrefetchRetryInterval time.Duration = 30 * time.Second
 
 	// FinalizerUpdateTimeout bounds the API call that removes the cleanup finalizer once the
@@ -51,7 +51,7 @@ const (
 )
 
 // ErrBackupSecretsPrefetch marks failures while loading storage credentials or CustomCA data
-// required for physical backup cleanup.
+// required for physical backup or BackupConfig cleanup.
 var ErrBackupSecretsPrefetch = errors.New("backup storage secrets prefetch failed")
 
 // DeletionRequest represents a request to delete a resource
@@ -71,20 +71,24 @@ type BackupDeletionController struct {
 	// Deletion queues, each BackupConfig should have its own queue to make its deletions serialized
 	// Key - BackupConfig.Namespace + "/" + BackupConfig.Name
 	// Values - DeletionRequest objects
-	deletionQueues    map[string](chan DeletionRequest)
-	queueMX           sync.Mutex
-	queueCtxCancels   map[string]context.CancelFunc // Cancel functions for queue processing goroutines contexts
-	deletionSemaphore *semaphore.Weighted
+	deletionQueues        map[string](chan DeletionRequest)
+	queueMX               sync.Mutex
+	queueCtxCancels       map[string]context.CancelFunc // Cancel functions for queue processing goroutines contexts
+	pendingRetries        map[DeletionRequest]struct{}  // Tracks deduplicated scheduled prefetch retries
+	prefetchRetryInterval time.Duration
+	deletionSemaphore     *semaphore.Weighted
 }
 
 // NewBackupDeletionController creates a new BackupDeletionController
 func NewBackupDeletionController(client client.Client) *BackupDeletionController {
 	deletionSemaphore := semaphore.NewWeighted(int64(10))
 	return &BackupDeletionController{
-		Client:            client,
-		deletionQueues:    make(map[string]chan DeletionRequest),
-		queueCtxCancels:   map[string]context.CancelFunc{},
-		deletionSemaphore: deletionSemaphore,
+		Client:                client,
+		deletionQueues:        make(map[string]chan DeletionRequest),
+		queueCtxCancels:       map[string]context.CancelFunc{},
+		pendingRetries:        map[DeletionRequest]struct{}{},
+		prefetchRetryInterval: DeletionPrefetchRetryInterval,
+		deletionSemaphore:     deletionSemaphore,
 	}
 }
 
@@ -137,12 +141,6 @@ func (b *BackupDeletionController) EnqueueBackupDeletion(ctx context.Context, ba
 	}
 
 	backupKey := client.ObjectKeyFromObject(backup)
-
-	if shouldPrefetchForBackupDeletion(backup, backupConfig) {
-		if _, err := backupConfig.PrefetchSecretsData(ctx, b.Client); err != nil {
-			return fmt.Errorf("%w: while prefetching backup secrets data for backup %v: %w", ErrBackupSecretsPrefetch, backupKey, err)
-		}
-	}
 
 	// Create queue key from BackupConfig namespace and name
 	queueKey := backupConfig.Namespace + "/" + backupConfig.Name
@@ -221,12 +219,20 @@ func (b *BackupDeletionController) processDeletionQueue(
 	logger := logr.FromContextOrDiscard(ctx)
 	logger.Info("Starting deletion queue processor")
 
+	b.queueMX.Lock()
+	ch := b.deletionQueues[queueKey]
+	b.queueMX.Unlock()
+	if ch == nil {
+		logger.Info("Deletion queue missing on startup, stopping processor")
+		return
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			logger.Info("Stopping deletion queue processor")
 			return
-		case request := <-b.deletionQueues[queueKey]:
+		case request := <-ch:
 			logger.Info("Processing deletion request", "type", request.Type, "key", request.Key)
 
 			ctxWithTimeout, cancel := context.WithTimeout(ctx, DeletionRequestTimeout)
@@ -246,9 +252,65 @@ func (b *BackupDeletionController) processDeletionQueue(
 
 			if err != nil {
 				logger.Error(err, "Failed to process deletion request", "type", request.Type, "key", request.Key)
+				if errors.Is(err, ErrBackupSecretsPrefetch) {
+					b.schedulePrefetchRetry(ctx, queueKey, request)
+				}
 			}
 		}
 	}
+}
+
+// schedulePrefetchRetry re-enqueues a deletion request after prefetchRetryInterval when
+// storage credentials or CustomCA data failed to load. Concurrent failures for the same
+// request are deduplicated via pendingRetries, and the timer exits cleanly if ctx is done.
+func (b *BackupDeletionController) schedulePrefetchRetry(ctx context.Context, queueKey string, request DeletionRequest) {
+	logger := logr.FromContextOrDiscard(ctx)
+	delay := b.prefetchRetryInterval
+	if delay <= 0 {
+		delay = DeletionPrefetchRetryInterval
+	}
+
+	b.queueMX.Lock()
+	if _, exists := b.pendingRetries[request]; exists {
+		b.queueMX.Unlock()
+		return
+	}
+	b.pendingRetries[request] = struct{}{}
+	b.queueMX.Unlock()
+
+	logger.Info("Scheduling prompt retry after storage secrets/CA prefetch failure",
+		"type", request.Type, "key", request.Key, "retryAfter", delay)
+
+	go func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+
+		select {
+		case <-ctx.Done():
+			b.queueMX.Lock()
+			delete(b.pendingRetries, request)
+			b.queueMX.Unlock()
+			return
+		case <-timer.C:
+		}
+
+		b.queueMX.Lock()
+		delete(b.pendingRetries, request)
+		ch, exists := b.deletionQueues[queueKey]
+		b.queueMX.Unlock()
+
+		if !exists || ctx.Err() != nil {
+			return
+		}
+
+		select {
+		case ch <- request:
+			logger.Info("Re-enqueued resource for deletion after prefetch failure", "type", request.Type, "key", request.Key)
+		case <-ctx.Done():
+		default:
+			logger.Info("Deletion queue full, deferring prefetch retry to next reconcile", "type", request.Type, "key", request.Key)
+		}
+	}()
 }
 
 // deleteWALGBackup deletes the physical backup via WAL-G (could be long running) and removes finalizer from Backup resource after successful deletion
@@ -355,31 +417,6 @@ func removeBackupFinalizerDetached(ctx context.Context, backup *cnpgv1.Backup, c
 	return removeBackupFinalizer(finalizerCtx, backup, c)
 }
 
-func shouldPrefetchForBackupDeletion(backup *cnpgv1.Backup, backupConfig *v1beta1.BackupConfig) bool {
-	if backup.Labels == nil || backup.Annotations == nil {
-		return false
-	}
-	if backup.Annotations[v1beta1.BackupAllDependentsAnnotationName] != "" {
-		return false
-	}
-	if !containsString(backup.Finalizers, v1beta1.BackupFinalizerName) {
-		return false
-	}
-	if backup.Status.BackupID == "" {
-		return false
-	}
-	if backupConfig.Spec.Retention.IgnoreForBackupDeletion {
-		return false
-	}
-	writableCondition, writableCondFound := lo.Find(backupConfig.Status.Conditions, func(c metav1.Condition) bool {
-		return c.Type == v1beta1.ConditionTypeStorageWritable
-	})
-	if writableCondFound && writableCondition.Status == metav1.ConditionFalse {
-		return false
-	}
-	return true
-}
-
 func removeBackupFinalizer(ctx context.Context, backup *cnpgv1.Backup, client client.Client) error {
 	if !containsString(backup.Finalizers, v1beta1.BackupFinalizerName) {
 		return nil
@@ -415,7 +452,8 @@ func (b *BackupDeletionController) deleteBackupConfig(ctx context.Context, backu
 		backupConfigWithSecrets, err := backupConfig.PrefetchSecretsData(ctx, b)
 		if err != nil {
 			return fmt.Errorf(
-				"while fetching secrets data for backupConfig %v: %w",
+				"%w: while fetching secrets data for backupConfig %v: %w",
+				ErrBackupSecretsPrefetch,
 				client.ObjectKeyFromObject(backupConfig),
 				err,
 			)

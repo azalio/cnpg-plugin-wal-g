@@ -127,13 +127,10 @@ var _ = Describe("BackupDeletionController", func() {
 		Expect(fakeClient.Get(testCtx, client.ObjectKeyFromObject(backup), stored)).To(Succeed())
 		Expect(stored.Finalizers).To(ContainElement(v1beta1.BackupFinalizerName))
 	})
-})
 
-var _ = Describe("BackupReconciler deletion retry", func() {
-	It("retries promptly when CustomCA is missing ca.crt and recovers after ca.crt is restored", func() {
-		testCtx := context.Background()
-		cluster := createTestCluster("test-cluster", "default")
+	It("automatically retries queued Backup deletion after CustomCA ca.crt is restored", func() {
 		backupConfig, s3Secret := createTestBackupConfig("test-backupconfig", "default")
+		backupConfig.Spec.Retention.IgnoreForBackupDeletion = true
 		backupConfig.Spec.Storage.S3.CustomCA = &v1beta1.CustomCAReference{
 			Kind: "ConfigMap",
 			Name: "custom-ca",
@@ -146,34 +143,46 @@ var _ = Describe("BackupReconciler deletion retry", func() {
 			},
 			Data: map[string]string{},
 		}
-		backup := deletingBackupWithFinalizer("deleting-backup-missing-ca", "base_000000010000000100000001")
+		backup := deletingBackupWithFinalizer("retry-ca-backup", "base_000000010000000100000001")
 		backup.Labels = map[string]string{v1beta1.BackupPgVersionLabelName: "17"}
 		backup.Annotations = map[string]string{v1beta1.BackupAllDependentsAnnotationName: ""}
 
-		fakeClient := setupFakeBackupClient(backupConfig, s3Secret, caCM, backup, cluster)
-		reconciler := &BackupReconciler{
-			Client:             fakeClient,
-			Scheme:             fakeClient.Scheme(),
-			DeletionController: NewBackupDeletionController(fakeClient),
-		}
+		fakeClient := setupFakeBackupClient(backupConfig, s3Secret, caCM, backup)
+		controller := NewBackupDeletionController(fakeClient)
+		controller.prefetchRetryInterval = 50 * time.Millisecond
+		defer func() {
+			controller.queueMX.Lock()
+			for k, cancel := range controller.queueCtxCancels {
+				cancel()
+				delete(controller.queueCtxCancels, k)
+				delete(controller.deletionQueues, k)
+			}
+			controller.queueMX.Unlock()
+		}()
 
-		// Missing ca.crt triggers a short requeue instead of waiting DeletionRetryInterval.
-		result, err := reconciler.Reconcile(testCtx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(backup)})
-		Expect(err).NotTo(HaveOccurred())
-		Expect(result.RequeueAfter).To(Equal(DeletionPrefetchRetryInterval))
-		Expect(result.RequeueAfter).To(BeNumerically("<", DeletionRetryInterval))
+		Expect(controller.EnqueueBackupDeletion(testCtx, backup)).To(Succeed())
 
-		stored := &cnpgv1.Backup{}
-		Expect(fakeClient.Get(testCtx, client.ObjectKeyFromObject(backup), stored)).To(Succeed())
-		Expect(stored.Finalizers).To(ContainElement(v1beta1.BackupFinalizerName))
+		// While ca.crt is missing, the Backup keeps its cleanup finalizer and a retry is scheduled.
+		Consistently(func() bool {
+			stored := &cnpgv1.Backup{}
+			if err := fakeClient.Get(testCtx, client.ObjectKeyFromObject(backup), stored); err != nil {
+				return false
+			}
+			return containsString(stored.Finalizers, v1beta1.BackupFinalizerName)
+		}, 120*time.Millisecond, 20*time.Millisecond).Should(BeTrue())
 
-		// Once ca.crt is restored, EnqueueBackupDeletion succeeds without a prefetch error.
+		// Restore ca.crt without calling EnqueueBackupDeletion again; the scheduled retry completes cleanup.
 		caCM.Data["ca.crt"] = "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"
 		Expect(fakeClient.Update(testCtx, caCM)).To(Succeed())
 
-		Expect(reconciler.DeletionController.EnqueueBackupDeletion(testCtx, stored)).To(Succeed())
+		Eventually(func() bool {
+			err := fakeClient.Get(testCtx, client.ObjectKeyFromObject(backup), &cnpgv1.Backup{})
+			return apierrors.IsNotFound(err)
+		}, 2*time.Second, 20*time.Millisecond).Should(BeTrue())
 	})
+})
 
+var _ = Describe("BackupReconciler deletion retry", func() {
 	It("requeues a Backup that is being deleted so a failed or postponed deletion is retried", func() {
 		testCtx := context.Background()
 		cluster := createTestCluster("test-cluster", "default")
