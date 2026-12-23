@@ -128,9 +128,106 @@ var _ = Describe("BackupDeletionController", func() {
 		Expect(stored.Finalizers).To(ContainElement(v1beta1.BackupFinalizerName))
 	})
 
+	It("reports ErrBackupSecretsPrefetch with the BackupConfig key when CustomCA is missing ca.crt", func() {
+		backupConfig, s3Secret := createTestBackupConfig("test-backupconfig", "default")
+		backupConfig.Finalizers = append(backupConfig.Finalizers, v1beta1.BackupConfigFinalizerName)
+		backupConfig.Spec.Storage.S3.CustomCA = &v1beta1.CustomCAReference{
+			Kind: "ConfigMap",
+			Name: "custom-ca",
+			Key:  "ca.crt",
+		}
+		caCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "custom-ca",
+				Namespace: "default",
+			},
+			Data: map[string]string{},
+		}
+
+		fakeClient := setupFakeBackupClient(backupConfig, s3Secret, caCM)
+		controller := NewBackupDeletionController(fakeClient)
+
+		err := controller.deleteBackupConfig(testCtx, client.ObjectKeyFromObject(backupConfig))
+		Expect(err).To(MatchError(ErrBackupSecretsPrefetch))
+		Expect(err.Error()).To(ContainSubstring("default/test-backupconfig"))
+		Expect(err.Error()).To(ContainSubstring("ca.crt"))
+
+		stored := &v1beta1.BackupConfig{}
+		Expect(fakeClient.Get(testCtx, client.ObjectKeyFromObject(backupConfig), stored)).To(Succeed())
+		Expect(stored.Finalizers).To(ContainElement(v1beta1.BackupConfigFinalizerName))
+	})
+
+	It("deduplicates concurrent prefetch retries and cleans up pendingRetries on cancellation", func() {
+		controller := NewBackupDeletionController(setupFakeBackupClient())
+		controller.prefetchRetryInterval = 40 * time.Millisecond
+		queueKey := "default/test-backupconfig"
+		ch := make(chan DeletionRequest, 4)
+		controller.deletionQueues[queueKey] = ch
+		req := DeletionRequest{
+			Type: ResourceTypeBackup,
+			Key:  client.ObjectKey{Namespace: "default", Name: "dedup-backup"},
+		}
+
+		// Two calls before the timer fires must only enqueue one retry.
+		queueCtx, cancel := context.WithCancel(testCtx)
+		defer cancel()
+		controller.schedulePrefetchRetry(queueCtx, queueKey, req)
+		controller.schedulePrefetchRetry(queueCtx, queueKey, req)
+
+		Eventually(ch, time.Second, 10*time.Millisecond).Should(Receive(Equal(req)))
+		Consistently(ch, 100*time.Millisecond, 10*time.Millisecond).ShouldNot(Receive())
+
+		controller.queueMX.Lock()
+		_, stillPending := controller.pendingRetries[req]
+		controller.queueMX.Unlock()
+		Expect(stillPending).To(BeFalse())
+
+		// Canceling the queue context before the timer fires drops the pendingRetries entry without enqueueing.
+		cancelCtx, cancelTimer := context.WithCancel(testCtx)
+		controller.schedulePrefetchRetry(cancelCtx, queueKey, req)
+		cancelTimer()
+
+		Eventually(func() bool {
+			controller.queueMX.Lock()
+			defer controller.queueMX.Unlock()
+			_, exists := controller.pendingRetries[req]
+			return exists
+		}, time.Second, 10*time.Millisecond).Should(BeFalse())
+		Consistently(ch, 80*time.Millisecond, 10*time.Millisecond).ShouldNot(Receive())
+	})
+
+	It("does not schedule a prefetch retry for non-prefetch deletion errors", func() {
+		backupConfig, s3Secret := createTestBackupConfig("test-backupconfig", "default")
+		backup := deletingBackupWithFinalizer("bad-label-backup", "base_000000010000000100000001")
+		backup.Labels = map[string]string{v1beta1.BackupPgVersionLabelName: "not-a-number"}
+		backup.Annotations = map[string]string{v1beta1.BackupAllDependentsAnnotationName: ""}
+
+		fakeClient := setupFakeBackupClient(backupConfig, s3Secret, backup)
+		controller := NewBackupDeletionController(fakeClient)
+		controller.prefetchRetryInterval = 40 * time.Millisecond
+		defer func() {
+			controller.queueMX.Lock()
+			for k, cancel := range controller.queueCtxCancels {
+				cancel()
+				delete(controller.queueCtxCancels, k)
+				delete(controller.deletionQueues, k)
+			}
+			controller.queueMX.Unlock()
+		}()
+
+		Expect(controller.EnqueueBackupDeletion(testCtx, backup)).To(Succeed())
+
+		// Give processDeletionQueue time to fail pgVersion parsing and confirm no retry is scheduled.
+		Consistently(func() bool {
+			controller.queueMX.Lock()
+			defer controller.queueMX.Unlock()
+			return len(controller.pendingRetries) == 0
+		}, 150*time.Millisecond, 15*time.Millisecond).Should(BeTrue())
+	})
+
 	It("automatically retries queued Backup deletion after CustomCA ca.crt is restored", func() {
 		backupConfig, s3Secret := createTestBackupConfig("test-backupconfig", "default")
-		backupConfig.Spec.Retention.IgnoreForBackupDeletion = true
+		backupConfig.Spec.Retention.IgnoreForBackupDeletion = false
 		backupConfig.Spec.Storage.S3.CustomCA = &v1beta1.CustomCAReference{
 			Kind: "ConfigMap",
 			Name: "custom-ca",
@@ -162,7 +259,7 @@ var _ = Describe("BackupDeletionController", func() {
 
 		Expect(controller.EnqueueBackupDeletion(testCtx, backup)).To(Succeed())
 
-		// While ca.crt is missing, the Backup keeps its cleanup finalizer and a retry is scheduled.
+		// While ca.crt is missing and IgnoreForBackupDeletion is false, the Backup keeps its cleanup finalizer.
 		Consistently(func() bool {
 			stored := &cnpgv1.Backup{}
 			if err := fakeClient.Get(testCtx, client.ObjectKeyFromObject(backup), stored); err != nil {
@@ -171,9 +268,12 @@ var _ = Describe("BackupDeletionController", func() {
 			return containsString(stored.Finalizers, v1beta1.BackupFinalizerName)
 		}, 120*time.Millisecond, 20*time.Millisecond).Should(BeTrue())
 
-		// Restore ca.crt without calling EnqueueBackupDeletion again; the scheduled retry completes cleanup.
+		// Restore ca.crt and set IgnoreForBackupDeletion so the scheduled retry completes without shelling out to wal-g.
 		caCM.Data["ca.crt"] = "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"
 		Expect(fakeClient.Update(testCtx, caCM)).To(Succeed())
+		Expect(fakeClient.Get(testCtx, client.ObjectKeyFromObject(backupConfig), backupConfig)).To(Succeed())
+		backupConfig.Spec.Retention.IgnoreForBackupDeletion = true
+		Expect(fakeClient.Update(testCtx, backupConfig)).To(Succeed())
 
 		Eventually(func() bool {
 			err := fakeClient.Get(testCtx, client.ObjectKeyFromObject(backup), &cnpgv1.Backup{})

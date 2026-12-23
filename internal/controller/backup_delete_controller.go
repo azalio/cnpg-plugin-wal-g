@@ -252,7 +252,7 @@ func (b *BackupDeletionController) processDeletionQueue(
 
 			if err != nil {
 				logger.Error(err, "Failed to process deletion request", "type", request.Type, "key", request.Key)
-				if errors.Is(err, ErrBackupSecretsPrefetch) {
+				if errors.Is(err, ErrBackupSecretsPrefetch) && ctx.Err() == nil {
 					b.schedulePrefetchRetry(ctx, queueKey, request)
 				}
 			}
